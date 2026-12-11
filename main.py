@@ -54,8 +54,9 @@ EN_MONTHS = {
 
 WEEKDAY_NAMES = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
 
-# 星期表头行（用来定位日期列从第几列开始）
+# 星期表头行（用来定位日期列从第几列开始，以及每列是周几）
 WEEKDAY_HEADER_RE = re.compile(r"(星期[日一二三四五六]|週[日一二三四五六]|周[日一二三四五六])")
+WEEKDAY_INDEX = {"日": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6}
 
 logger = logging.getLogger("duty")
 
@@ -357,24 +358,46 @@ def parse_cell(text: str) -> tuple[list[tuple[str, str]], list[str]]:
     return duties, notes
 
 
-def _resolve_week_dates(days: list[int | None], year: int, month: int, prev_day: int):
-    """把一列「日」推算成完整日期（自动处理跨月）。"""
+def _column_weekdays(grid, offset: int) -> list[int]:
+    """从星期表头读出 7 列各是周几（0=周日 … 6=周六）。
+
+    读不出表头就按周日到周六兜底——实际班表就是这个版式。
+    """
+    for row in grid[:3]:
+        texts = [cell_text(c) for c in row]
+        cols: list[int] = []
+        for i in range(offset, offset + COLUMNS):
+            match = WEEKDAY_HEADER_RE.search(texts[i] if i < len(texts) else "")
+            if not match:
+                cols = []
+                break
+            cols.append(WEEKDAY_INDEX.get(match.group(1)[-1], i - offset))
+        if len(cols) == COLUMNS:
+            return cols
+    logger.warning("班表没有可识别的星期表头，按周日至周六顺序推算日期")
+    return list(range(COLUMNS))
+
+
+def _infer_week_dates(
+    year: int, month: int, week_index: int, weekdays: list[int]
+) -> list[dt.date | None]:
+    """按网格位置推算某周 7 列对应的日期，完全不读格子里的日期。
+
+    月历第一行必然包含当月 1 号，以那一周的周日为第 0 周起点，
+    每换一行加 7 天，再按列上的星期序号取到具体日期。跨月、跨年自动成立，
+    某个日期格没填（如 12/18）也不影响内容归入正确的日期。
+    """
+    first = dt.date(year, month, 1)
+    sunday = first - dt.timedelta(days=(first.weekday() + 1) % 7)
+    start = sunday + dt.timedelta(weeks=week_index)
     dates: list[dt.date | None] = []
-    for day in days:
-        if day is None:
-            dates.append(None)
-            continue
-        if prev_day and day + 15 < prev_day:  # 日期回跳 => 进入下个月
-            month += 1
-            if month > 12:
-                month, year = 1, year + 1
-        prev_day = day
+    for weekday in weekdays:
         try:
-            dates.append(dt.date(year, month, day))
-        except ValueError:  # 兜底：推算出的日期不存在（如 9/31）就丢弃，别让整份表解析失败
-            logger.warning("忽略非法日期 %04d-%02d-%02d", year, month, day)
+            dates.append(start + dt.timedelta(days=weekday))
+        except OverflowError:  # 年份越界兜底，别让整份表解析失败
+            logger.warning("推算出非法日期（%s + %d 天）", start, weekday)
             dates.append(None)
-    return dates, year, month, prev_day
+    return dates
 
 
 def cell_day(value) -> int | None:
@@ -435,9 +458,8 @@ def parse_grid(grid, source: str = "") -> dict[dt.date, DaySchedule]:
     base_month = int(match.group(2)) if match else dt.date.today().month
 
     schedule: dict[dt.date, DaySchedule] = {}
-    year, month = base_year, base_month
-    prev_day = 0
-    first_week = True
+    column_weekdays = _column_weekdays(grid, offset)
+    week_index = 0
     week_dates: list[dt.date | None] = []
     buffers: list[str] = []
 
@@ -454,13 +476,10 @@ def parse_grid(grid, source: str = "") -> dict[dt.date, DaySchedule]:
         body = (list(row)[offset:] + [""] * COLUMNS)[:COLUMNS]
         days = [cell_day(c) for c in body]
         if sum(d is not None for d in days) >= 2:  # 一行里有多个日期 => 日期行
-            if first_week and days[0] not in (None, 1):
-                month -= 1  # 首行不是 1 号 => 该周属于上个月
-                if month < 1:
-                    month, year = 12, year - 1
-            first_week = False
             flush()
-            week_dates, year, month, prev_day = _resolve_week_dates(days, year, month, prev_day)
+            # 日期按网格位置推算，不读格子里的日号：格子漏填也不影响归档
+            week_dates = _infer_week_dates(base_year, base_month, week_index, column_weekdays)
+            week_index += 1
             buffers = [""] * COLUMNS
             continue
         if not week_dates:

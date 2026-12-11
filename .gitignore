@@ -12,6 +12,9 @@ wheels/
 # Logs
 logs/
 
+# Local downloaded schedule workbooks
+download/
+
 # Secrets
 .env
 outlook/
